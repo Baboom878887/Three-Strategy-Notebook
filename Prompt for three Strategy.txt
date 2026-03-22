@@ -1,0 +1,1037 @@
+================================================================================
+QUANTCONNECT RESEARCH NOTEBOOK PROMPT — THREE SHORT-SIDE ALPHA SIGNALS
+MULTI-INDEX EDITION: S&P 500 / RUSSELL 2000 / NASDAQ 100
+================================================================================
+
+PREAMBLE FOR THE LLM
+--------------------------------------------------------------------------------
+You are building a QuantConnect cloud research notebook (QuantBook) that
+investigates three independent short-side alpha signals — (1) individual stock
+implied volatility skew (put-call risk reversal), (2) composite equity issuance
+factor from balance sheet data, and (3) analyst estimate revision breadth
+approximated from consensus EPS flow — across three distinct equity universes:
+the S&P 500, the Russell 2000, and the Nasdaq 100. A primary research objective
+is to determine whether each signal's alpha is concentrated in a specific index
+membership type (large-cap, small-cap, or tech-growth) rather than being
+uniformly present. Every backtest must produce per-index attribution so that
+concentration and orthogonality across universes can be measured.
+
+The notebook must run entirely within QuantConnect's cloud research environment.
+All code must be compatible with the QuantConnect Python API. No
+multiprocessing.Pool, concurrent.futures.ProcessPoolExecutor, or any forked
+parallelism is permitted — use vectorized pandas/numpy operations and plain
+Python loops instead. The only source of parallelism allowed is numpy's internal
+BLAS threading.
+
+This notebook constructs its own universe from scratch using QuantConnect's
+built-in constituent data. It does NOT depend on the stock_ls namespace for
+universe membership, though it may optionally load price/return panels from
+stock_ls for any overlapping tickers to save compute time. All primary output
+is cached to the three_signals_v2 namespace.
+
+CRITICAL STORAGE CONSTRAINT: The QC Object Store budget for this notebook is
+600 MB (part of a shared 2 GB across all notebooks). Every cache save must
+apply zlib.compress(pickle.dumps(obj, protocol=pickle.HIGHEST_PROTOCOL),
+level=6) and every load must apply pickle.loads(zlib.decompress(bytes(
+qb.object_store.read_bytes(key)))). Intermediate DataFrames must use the
+smallest viable dtypes (float32 instead of float64, int16/int8 for integers,
+pd.Categorical for repeated string columns) before caching. Any DataFrame that
+would exceed ~80 MB uncompressed must be downcast before storage. The combined
+universe across all three indices is large (~2,200 unique tickers before
+liquidity filtering); storage discipline is non-negotiable.
+
+STORAGE BUDGET ALLOCATION ACROSS SECTIONS:
+    Section 1  — Universe & price panels          ~60 MB compressed
+    Section 2  — Skew panels (options sub-univ)   ~25 MB compressed
+    Section 3  — Issuance panels                  ~20 MB compressed
+    Section 4  — Revision panels                  ~15 MB compressed
+    Sections 5-7 — Backtest results               ~10 MB compressed
+    Section 8  — Ensemble                         ~8  MB compressed
+    Reserve                                        ~462 MB
+    Total ceiling                                  600 MB
+
+If any section's cache approaches its allocation, drop lower-priority columns
+(e.g., intermediate z-score panels) and keep only the final daily signal panel
+and the backtest return series.
+
+
+================================================================================
+SECTION 0 — IMPORTS, CONFIGURATION, QUANTBOOK INIT, CACHE HELPERS
+================================================================================
+
+WHAT TO BUILD:
+Import standard libraries plus zlib for compression. Set up QuantBook. Define
+the full parameter block for all three signals and all three universes so every
+magic number is visible and documented in one place. Implement compressed cache
+helpers. No cross-namespace universe dependency.
+
+PARAMETERS TO DEFINE (document the rationale for each):
+
+    TRAIN_START      = datetime(2014, 1, 1)
+    TRAIN_END        = datetime(2024, 12, 31)   # hard wall, assert enforced
+    TEST_START       = datetime(2025, 1, 1)     # reserved, do not use
+
+    OBJ_PREFIX       = "three_signals_v2"
+
+    # Index labels — used throughout for tagging and attribution
+    INDEX_SP500      = "SP500"
+    INDEX_R2000      = "R2000"
+    INDEX_NDX100     = "NDX100"
+    ALL_INDICES      = [INDEX_SP500, INDEX_R2000, INDEX_NDX100]
+
+    # Universe liquidity filters (applied per index)
+    MIN_PRICE        = 5.0
+    MIN_ADV_SP500    = 10e6    # S&P 500: higher liquidity bar
+    MIN_ADV_NDX100   = 20e6    # Nasdaq 100: even higher (mega-caps)
+    MIN_ADV_R2000    = 1e6     # Russell 2000: lower bar, small-caps
+    MAX_UNIVERSE_PER_INDEX = 500   # cap Russell pull to avoid runaway compute
+
+    # Signal 1 — Skew
+    SKEW_DTE_MIN     = 21
+    SKEW_DTE_MAX     = 45
+    SKEW_ATM_TOL     = 0.05        # +/-5% moneyness for ATM IV
+    SKEW_DELTA_TOL   = 0.10        # +/-10% delta tolerance for 25-delta wings
+    SKEW_HOLD_DAYS   = 21
+    SKEW_N_SHORT_PCT = 0.20        # short bottom 20% by skew within each index
+    SKEW_LOOKBACK_Z  = 63
+    # Options sub-universe: top N by ADV from each index
+    SKEW_N_OPTIONS_SP500  = 80
+    SKEW_N_OPTIONS_NDX100 = 60
+    SKEW_N_OPTIONS_R2000  = 40     # small-caps: thinner options markets
+
+    # Signal 2 — Composite Issuance
+    ISO_LOOKBACK_Q   = 4
+    ISO_HOLD_DAYS    = 63
+    ISO_N_SHORT_PCT  = 0.20
+    ISO_NEUTRALIZE   = True        # sector-neutralize within each index
+    ISO_STALE_MONTHS = 6           # max age of filing before treated as NaN
+
+    # Signal 3 — Revision Breadth
+    REV_LOOKBACK_W   = 4
+    REV_MIN_OBS      = 6
+    REV_HOLD_DAYS    = 42
+    REV_N_SHORT_PCT  = 0.20
+    REV_ZSCORE_WIN   = 63
+
+CACHE HELPERS — implement exactly:
+
+    import zlib, pickle, gc
+
+    def _compress(obj):
+        return zlib.compress(
+            pickle.dumps(obj, protocol=pickle.HIGHEST_PROTOCOL), level=6)
+
+    def _decompress(data):
+        return pickle.loads(zlib.decompress(bytes(data)))
+
+    def obj_key(name):
+        return f"{OBJ_PREFIX}/{name}"
+
+    def save_to_store(key, obj):
+        compressed = _compress(obj)
+        qb.object_store.save_bytes(obj_key(key), compressed)
+        print(f"  [SAVED] '{key}' — {len(compressed)/1e6:.2f} MB compressed")
+
+    def load_from_store(key):
+        data = qb.object_store.read_bytes(obj_key(key))
+        obj = _decompress(data)
+        print(f"  [LOADED] '{key}'")
+        return obj
+
+    def store_exists(key):
+        return qb.object_store.contains_key(obj_key(key))
+
+    def load_cross_ns(prefix, key):
+        full_key = f"{prefix}/{key}"
+        raw = qb.object_store.read_bytes(full_key)
+        try:
+            return _decompress(raw)
+        except Exception:
+            return pickle.loads(bytes(raw))
+
+    def downsample_df(df):
+        """Downsample all float64 to float32 in place. Return df."""
+        for col in df.select_dtypes(include='float64').columns:
+            df[col] = df[col].astype(np.float32)
+        return df
+
+Assert TRAIN_END < TEST_START at startup. Print QuantConnect environment info.
+
+
+================================================================================
+SECTION 1 — UNIVERSE CONSTRUCTION: S&P 500, RUSSELL 2000, NASDAQ 100
+================================================================================
+
+WHAT TO BUILD:
+Construct a clean, point-in-time correct equity universe for each of the three
+indices. Tag every ticker with its index membership. Build a combined price and
+log-return panel for all unique tickers. This section is the data foundation
+for all three signals.
+
+INDEX MEMBERSHIP SOURCING:
+
+S&P 500:
+Use QC's built-in universe selection for the S&P 500. Add a universe using:
+
+    spy_etf = qb.add_equity("SPY", Resolution.DAILY)
+    # Pull the ETF constituent list as a proxy for index membership
+    # Alternatively use QC's index constituent data if available:
+    # universe = qb.add_universe(qb.universe.index.sp500())
+
+The cleanest approach in QC research notebooks is to use the current SPY
+holdings as the universe proxy. Pull the most recent available constituent
+list via:
+
+    holdings = qb.get_etf_constituents("SPY")
+
+This returns current membership. For a historically accurate backtest, also
+pull SPY constituent history if available via QC's ETF constituent dataset.
+If historical constituents are unavailable, use the current list with a
+survivorship-bias warning logged to output.
+
+Russell 2000:
+Use IWM (iShares Russell 2000 ETF) as the proxy:
+
+    holdings_r2000 = qb.get_etf_constituents("IWM")
+
+Cap at MAX_UNIVERSE_PER_INDEX = 500 names, ranked by market cap descending.
+The full Russell 2000 has ~2,000 names but most have insufficient options
+liquidity for Signal 1 and sparse Sharadar coverage for Signals 2 and 3.
+Filtering to the top 500 by market cap within IWM retains the investable
+small-cap universe while keeping compute tractable.
+
+Nasdaq 100:
+Use QQQ (Invesco QQQ ETF) as the proxy:
+
+    holdings_ndx = qb.get_etf_constituents("QQQ")
+
+The Nasdaq 100 has ~100 names by definition, but use all available rather than
+sub-selecting further.
+
+INDEX MEMBERSHIP TAGGING:
+Build a master ticker list (deduplicated union of all three index constituent
+lists). For each ticker, record which indices it belongs to as a frozenset.
+A ticker can belong to multiple indices (e.g., AAPL is in S&P 500, Nasdaq 100,
+and technically has some small-cap ETF exposure). Store this in a dict:
+
+    membership = {
+        "AAPL": {"SP500", "NDX100"},
+        "MSFT": {"SP500", "NDX100"},
+        "SMCI": {"SP500"},
+        "BOOT": {"R2000"},
+        ...
+    }
+
+Also build the reverse mapping: index_members[INDEX_SP500] = [list of tickers].
+
+EXPECTED UNIVERSE SIZES (before liquidity filtering):
+- S&P 500 constituents: ~503 tickers
+- Russell 2000 proxy (top 500 of IWM): ~500 tickers
+- Nasdaq 100 constituents: ~101 tickers
+- Unique tickers in union: ~900-1,000 (significant SP500/NDX100 overlap,
+  minimal R2000 overlap with the others)
+
+LIQUIDITY FILTERING:
+After pulling constituent lists, add each equity to QC and pull 63-day trailing
+average daily dollar volume (ADV). Apply the per-index ADV filters from Section
+0 parameters. Tickers failing the ADV filter for all their index memberships
+are dropped from the universe entirely. A ticker failing the ADV filter for one
+index but passing for another retains its membership only in the passing index.
+
+Log clearly:
+- How many tickers were in each raw constituent list
+- How many passed liquidity filters
+- How many unique tickers remain in the combined universe
+- Overlap counts: SP500 ∩ NDX100, SP500 ∩ R2000, NDX100 ∩ R2000
+
+PRICE AND RETURN PANEL CONSTRUCTION:
+Pull daily OHLCV for all unique tickers in the combined universe from
+TRAIN_START to TRAIN_END using Resolution.DAILY and
+DataNormalizationMode.ADJUSTED. Build:
+
+    price_df    — DataFrame (dates x tickers), float32, close prices
+    returns_df  — DataFrame (dates x tickers), float32, log returns
+    volume_df   — DataFrame (dates x tickers), float32, daily dollar volume
+                  (close * volume, used for ADV calculations later)
+
+Memory estimate before compression: ~1,000 tickers x 2,750 days x 4 bytes
+x 3 panels = ~33 MB uncompressed. Manageable.
+
+Pull in batches of 100 tickers to avoid timeout. Use a progress counter.
+After each batch, del intermediate objects and call gc.collect().
+
+OPTIONAL CROSS-NAMESPACE REUSE: Before pulling price data, check whether
+stock_ls/section1_price_panel_v2 exists. If it does, load it and extract any
+overlapping tickers to avoid re-pulling. Only pull the delta (tickers not in
+the stock_ls panel) from QC directly.
+
+STORAGE:
+Downcast all panels to float32 before caching. Cache as a single dict:
+
+    section1_universe_v1:
+        price_df         — float32 DataFrame
+        returns_df       — float32 DataFrame
+        volume_df        — float32 DataFrame (or just ADV_series per ticker)
+        membership       — dict {ticker: set of index labels}
+        index_members    — dict {index_label: [ticker list]}
+        universe_meta    — dict with sizes, date range, overlap counts
+        spy_returns      — float32 Series (SPY daily log returns, benchmark)
+
+VISUALIZATION (4 panels):
+1. Bar chart: universe size per index (raw constituent count vs post-liquidity-
+   filter count), side by side. Annotate overlap sizes.
+2. Venn-style overlap table: 3x3 matrix showing |A ∩ B| for each index pair
+   plus the triple overlap |SP500 ∩ NDX100 ∩ R2000|. (Use a table, not an
+   actual Venn diagram — they don't render cleanly in matplotlib.)
+3. Distribution of market cap (or ADV as proxy) per index, as overlapping
+   histograms on a log x-axis. This visualizes the structural difference
+   between the three universes: NDX100 skews mega-cap, SP500 is large-cap,
+   R2000 is small-cap with a long right tail.
+4. Heatmap of pairwise return correlation (median across all ticker pairs
+   within each index vs across index pairs). This shows baseline co-movement
+   structure: NDX100 stocks are highly correlated with each other; R2000
+   stocks are less correlated with SP500/NDX100.
+
+INTERPRETATION BLOCK: Print the final combined universe size, the breakdown
+by index, the ADV ranges per index, and a flag if survivorship bias is present
+(i.e., if only current constituents were used rather than historical).
+
+
+================================================================================
+SECTION 2 — SIGNAL 1 DATA: INDIVIDUAL STOCK OPTIONS CHAINS FOR SKEW
+================================================================================
+
+RESEARCH QUESTION:
+Does the cross-sectional rank of individual stock put-call implied volatility
+skew predict subsequent 21-day returns? And critically: is this predictive
+relationship stronger within the Nasdaq 100 (growth stocks with informed options
+flow), the S&P 500 (large-cap with efficient options markets), or the Russell
+2000 (small-caps where options markets are thinner and potentially less
+efficiently priced)?
+
+MECHANISM:
+Informed traders who cannot short a stock directly — or who want leveraged
+downside exposure without triggering short-sale disclosure — buy OTM puts. This
+demand pressure drives up put IV relative to call IV. The resulting negative
+skew signals informed directional pessimism not yet reflected in stock prices.
+The effect may vary by universe: in the Nasdaq 100, options markets are deep
+and liquid, meaning skew may be priced quickly (weaker signal); in the Russell
+2000, thinner options markets may mean skew persists longer (stronger signal
+if it exists at all). Testing across all three allows this hypothesis to be
+evaluated empirically rather than assumed.
+
+OPTIONS SUB-UNIVERSE CONSTRUCTION:
+From the combined universe built in Section 1, select the options-eligible
+sub-universe per index using the parameters from Section 0:
+
+    - SP500: top SKEW_N_OPTIONS_SP500 = 80 tickers by ADV
+    - NDX100: top SKEW_N_OPTIONS_NDX100 = 60 tickers by ADV
+    - R2000: top SKEW_N_OPTIONS_R2000 = 40 tickers by ADV
+
+After deduplication (a ticker appearing in both SP500 and NDX100 is only
+processed once for options data), the total options sub-universe should be
+approximately 150-180 unique tickers. Tag each with its index membership for
+attribution later.
+
+OPTIONS CHAIN PULL:
+For each ticker in the options sub-universe, call:
+
+    opt = qb.add_option(equity_symbol)
+    opt.set_filter(lambda u: u.include_weeklys()
+                              .strikes(-20, 20)
+                              .expiration(SKEW_DTE_MIN, SKEW_DTE_MAX))
+    history = qb.history[OptionUniverse](opt.symbol, TRAIN_START, TRAIN_END)
+
+Process in batches of 15 tickers (smaller than before due to larger total
+count). After each batch, save an intermediate cache key:
+section2_skew_batch_{batch_idx}_v1. At the end, load and merge all batches.
+Check for existing batch caches before processing to enable restart from
+interruption.
+
+For each date and each ticker in the chain history, extract:
+- ATM IV: average IV of nearest-to-ATM call and put within SKEW_ATM_TOL
+- OTM put IV: put contract whose delta is closest to -0.25 (within
+  SKEW_DELTA_TOL)
+- OTM call IV: call contract whose delta is closest to +0.25 (within
+  SKEW_DELTA_TOL)
+- Raw skew: put_iv_25d - call_iv_25d
+- Normalized skew: (put_iv_25d - call_iv_25d) / atm_iv
+- Index tag: which index this ticker belongs to (can be multiple)
+
+DATA QUALITY FILTERS:
+- Skip contracts where implied_volatility <= 0 or implied_volatility > 3.0
+- Skip rows where underlying price is NaN or zero
+- Require at least one valid put wing and one valid call wing per date/ticker
+
+STORAGE:
+Build three separate skew panels (one per index), float32, with NaN where
+data is missing. Also build a combined panel with a column-level MultiIndex
+(ticker, index_label) for tickers in multiple indices — or more simply, store
+separate dicts keyed by index label.
+
+Cache as section2_skew_panel_v1 containing:
+    skew_by_index  — dict {index_label: DataFrame (dates x tickers, float32)}
+    atm_iv_by_index — dict {index_label: DataFrame (dates x tickers, float32)}
+    options_universe_by_index — dict {index_label: [ticker list]}
+    coverage_stats — dict with per-index coverage percentages
+
+VISUALIZATION (4 panels):
+1. Options coverage heatmap per index: for each index, show the fraction of
+   tickers with >50% valid skew coverage by year. Arrange as 3 side-by-side
+   heatmaps (one per index). This immediately shows that R2000 will have lower
+   coverage than SP500/NDX100.
+2. Time series of cross-sectional median normalized skew, plotted separately
+   for each index on the same axes with different colors. Mark COVID (March
+   2020) and Aug 2024 VIX spike. The hypothesis is that R2000 skew is more
+   volatile and spikes more sharply in stress events.
+3. Distribution of normalized skew by index (overlapping histograms). Test
+   whether the R2000 skew distribution has fatter tails than SP500/NDX100.
+4. Cross-index skew correlation: for tickers appearing in multiple indices
+   (SP500 ∩ NDX100 overlap), compare their skew values — they should be
+   identical since it's the same stock. This is a data sanity check.
+
+INTERPRETATION BLOCK: Per index, print: tickers with >50% coverage, median
+normalized skew, fraction of negative skew observations, and mean skew level
+during bull years (2017, 2019, 2021) vs bear years (2018, 2022).
+
+
+================================================================================
+SECTION 3 — SIGNAL 2 DATA: COMPOSITE ISSUANCE FROM SHARADAR SF1
+================================================================================
+
+RESEARCH QUESTION:
+Does composite equity issuance (net equity + debt + asset expansion) predict
+underperformance, and is the signal stronger in the Russell 2000 (where small
+companies issue more opportunistically and markets are slower to price the
+signal) versus the S&P 500 and Nasdaq 100 (where issuance is well-covered and
+quickly priced in)?
+
+MECHANISM:
+Management reveals private valuation views through financing decisions. Equity
+issuance at current prices signals management believes shares are overvalued.
+The composite factor combines three forms of capital commitment to reduce single-
+source noise. The signal is expected to be weakest in the Nasdaq 100 because:
+(a) tech growth companies routinely issue stock for employee compensation
+regardless of valuation views, contaminating the signal; (b) analyst coverage
+is highest in NDX100, meaning issuance is rapidly priced. The signal may be
+strongest in the Russell 2000 where: (a) analyst coverage is sparse, (b) retail
+investor base is slower to react to filing disclosures, (c) management has more
+information advantage.
+
+WHAT TO BUILD:
+Pull Sharadar SF1 data for the full combined universe (all three indices). The
+SF1 pull is one call for all tickers — do not pull per-index separately.
+
+Fields needed:
+    shareswa, sharesbasic, debtusd, assetsusd, cashusd,
+    reportperiod, datekey, ticker, dimension
+
+Filter dimension == 'ARQ'. Use datekey as signal date.
+
+COMPOSITE ISSUANCE SCORE CONSTRUCTION (same formula as before):
+
+    delta_shares     = (shareswa_t - shareswa_{t-1}) / shareswa_{t-1}
+    delta_debt       = (debtusd_t - debtusd_{t-1}) / assetsusd_{t-1}
+    delta_assets_net = (assetsusd_t - assetsusd_{t-1}
+                        - (cashusd_t - cashusd_{t-1})) / assetsusd_{t-1}
+    iso_raw          = z(delta_shares) + z(delta_debt) + z(delta_assets_net)
+
+Z-scoring must be computed WITHIN EACH INDEX separately, not pooled. This is
+critical: the Russell 2000 has systematically different issuance behavior
+(smaller companies issue more frequently as a fraction of capital) and pooled
+z-scoring would bias the ranking. Compute:
+
+    iso_raw_sp500  — z-scored within SP500 members at each quarter-end
+    iso_raw_r2000  — z-scored within R2000 members at each quarter-end
+    iso_raw_ndx100 — z-scored within NDX100 members at each quarter-end
+
+For tickers in multiple indices, compute and store their score under each
+index's normalization separately.
+
+SECTOR NEUTRALIZATION:
+Apply sector neutralization within each index separately. Use Sharadar's own
+sector field from SF1 (the 'sector' column) as the GICS sector label.
+Within each index-quarter, subtract the sector mean of iso_raw to get the
+sector-neutral score iso_neutral_sp500, iso_neutral_r2000, iso_neutral_ndx100.
+
+FORWARD-FILL TO DAILY:
+Forward-fill each index's quarterly iso score into a daily panel aligned to
+price_df dates. Apply ISO_STALE_MONTHS = 6 staleness cutoff.
+
+STORAGE:
+Six daily panels total (raw + neutral) x 3 indices. Each panel is (dates x
+index_tickers, float32). Total uncompressed before compression:
+~500 tickers x 2,750 days x 4 bytes x 6 panels = ~33 MB. Should compress to
+~8-12 MB.
+
+Cache as section3_issuance_panel_v1 containing:
+    iso_raw     — dict {index_label: DataFrame (dates x tickers, float32)}
+    iso_neutral — dict {index_label: DataFrame (dates x tickers, float32)}
+    iso_quarterly — the raw quarterly events DataFrame (downcast, all tickers)
+    meta        — coverage stats per index
+
+VISUALIZATION (4 panels):
+1. Time series of cross-sectional standard deviation of iso_raw per index,
+   all three on the same axes. The hypothesis is that R2000 shows higher
+   dispersion (more issuance variability) and that SP500 showed a spike in
+   2020-21 (COVID equity raises + SPAC activity).
+2. Quintile 63-day forward return profile per index: for each index separately,
+   show the mean 63-day forward return for each of the 5 issuance quintiles.
+   Plot as a 3-panel subplot (one per index) with a bar chart per quintile.
+   If the signal works in R2000 but not SP500, the Q5 bar will be negative
+   only in the R2000 subplot.
+3. Sector composition of top-quintile issuers per index: stacked bar chart
+   showing which sectors dominate the high-issuance cohort within each index.
+   Expect NDX100 to be dominated by tech; R2000 by biotech and energy.
+4. Cross-index issuance correlation: for tickers in SP500 ∩ NDX100 overlap,
+   scatter plot of their iso_raw_sp500 score vs iso_raw_ndx100 score. Should
+   be highly correlated (same data, similar normalization peers). Large
+   deviations indicate how much the reference peer group (z-scoring basis)
+   matters to final signal rank.
+
+INTERPRETATION BLOCK: Per index, print: tickers with valid SF1 data, quarters
+covered, mean composite issuance score, fraction of tickers in top quintile
+with positive vs negative 63-day forward returns (the raw IC without any
+portfolio construction), and which sector dominates the short side.
+
+
+================================================================================
+SECTION 4 — SIGNAL 3 DATA: ANALYST REVISION BREADTH FROM CONSENSUS EPS
+================================================================================
+
+RESEARCH QUESTION:
+Does sustained downward revision in consensus EPS estimates predict
+underperformance, and is the predictive power structurally different across
+the three universes? The hypothesis is that the signal is strongest in the
+Russell 2000 (sparse analyst coverage means revisions are rare and highly
+informative when they occur) and weakest in the Nasdaq 100 (extremely high
+analyst coverage with multiple competing estimates means consensus moves are
+immediately priced).
+
+MECHANISM:
+Analyst revisions reflect private information gathering between earnings
+announcements. Unlike PEAD (backward-looking surprise), revision breadth
+captures the forward-looking deterioration narrative as it develops. In the
+Russell 2000, a single analyst downgrade can move the consensus materially —
+and because fewer participants are watching, the price impact may lag the
+revision by days or weeks. In the Nasdaq 100, every analyst move is on a
+Bloomberg terminal within seconds and prices react almost immediately.
+
+WHAT TO BUILD:
+Pull Sharadar SF1 epsnxtq field for all combined universe tickers.
+
+    epsnxtq   — consensus EPS estimate for next quarter (as of datekey)
+    datekey   — point-in-time date
+    ticker
+    dimension — 'ARQ' only
+
+REVISION VELOCITY CONSTRUCTION:
+For each ticker, build a time series of epsnxtq indexed by datekey.
+Forward-fill to daily. Then compute, at each trading date:
+
+    rev_velocity_t = (epsnxtq_t - mean(epsnxtq_{t-4wks to t-1wk}))
+                     / (abs(mean(epsnxtq_{t-4wks to t-1wk})) + 1e-4)
+
+Apply rolling REV_ZSCORE_WIN-day z-score WITHIN EACH INDEX separately
+(same reason as issuance: R2000 firms have structurally different estimate
+revision patterns than NDX100 mega-caps).
+
+Z-score outputs: rev_z_sp500, rev_z_r2000, rev_z_ndx100.
+
+EDGE CASES (same as before, but handle explicitly for R2000):
+- Loss-making firms (negative epsnxtq): use abs(denominator) + 1e-4
+- Near-zero epsnxtq (common in small-cap biotech): NaN-fill if
+  abs(epsnxtq_t) < 0.01
+- Single-analyst coverage (common in R2000): flag these tickers separately
+  as single_analyst_flag = True. The "consensus" revision is actually one
+  analyst's view — informative but noisier. Test the signal with and without
+  single-analyst tickers for R2000.
+- Minimum 6 quarterly observations required to compute a valid rev_velocity.
+
+ANALYST COVERAGE DENSITY FEATURE:
+For each ticker-date, also compute a coverage_count proxy: the number of
+distinct datekey observations in the trailing 90 days (proxy for how many
+analysts are updating their estimate). Store this as a float32 panel.
+It will be used in Section 7 to test whether the signal is stronger for
+thinly-covered stocks.
+
+STORAGE:
+Three daily rev_z panels (one per index) plus the coverage_count panel and
+raw quarterly data. Estimate ~10-15 MB compressed.
+
+Cache as section4_revision_panel_v1 containing:
+    rev_z             — dict {index_label: DataFrame (dates x tickers, float32)}
+    coverage_count    — DataFrame (dates x all_tickers, float32)
+    rev_quarterly_raw — raw SF1 epsnxtq data (downcast)
+    meta              — per-index coverage stats
+
+VISUALIZATION (4 panels):
+1. Time series of the cross-sectional 10th percentile of rev_velocity per
+   index (3 lines, same axes). The R2000 line should show larger amplitude
+   swings (more volatile estimate revisions) and a different seasonal pattern
+   than SP500/NDX100 (smaller companies have less regular reporting cadence).
+2. Analyst coverage density distribution per index: histogram of
+   coverage_count values for each index. This quantifies the structural
+   difference: NDX100 tickers will have high coverage_count (many analysts
+   updating frequently); R2000 tickers will cluster at low counts.
+3. Autocorrelation of rev_velocity at lags 1-63 trading days, plotted
+   separately per index. The hypothesis: R2000 autocorrelation decays slower
+   (revisions persist longer) than NDX100 (revisions are immediately absorbed).
+4. Scatter: rev_velocity vs subsequent 42-day return for bottom quintile events,
+   plotted separately per index as 3 subplots. Add OLS regression line to each.
+   The slope should be steepest (most negative) for R2000 if the hypothesis
+   holds.
+
+
+================================================================================
+SECTION 5 — SIGNAL 1 BACKTEST: IV SKEW SHORT PORTFOLIO
+================================================================================
+
+RESEARCH QUESTION:
+Does the IV skew short portfolio generate alpha, and is the alpha concentrated
+in a specific index? Is the skew signal strongest in R2000 (thin options
+markets, slower price discovery), SP500 (liquid options but may still contain
+informed flow), or NDX100 (deepest options market, fastest price discovery)?
+
+PORTFOLIO CONSTRUCTION (run separately for each index):
+At each month-end rebalance date, within each index's options sub-universe,
+rank tickers by norm_skew. Select the top SKEW_N_SHORT_PCT = 20% (highest
+skew = most expensive puts = steepest negative skew) as the short portfolio
+for that index. Build equal-weight short portfolios:
+
+    skew_port_sp500  — short portfolio from SP500 options sub-universe
+    skew_port_r2000  — short portfolio from R2000 options sub-universe
+    skew_port_ndx100 — short portfolio from NDX100 options sub-universe
+    skew_port_combined — equal-weight blend of all three index portfolios,
+                         reweighted by inverse of each index portfolio's
+                         trailing 63-day volatility
+
+TRANSACTION COST MODEL (per index):
+- SP500:  10 bps round-trip, 75 bps/year borrow (liquid, standard borrow)
+- NDX100: 10 bps round-trip, 60 bps/year borrow (very liquid, cheap borrow)
+- R2000:  15 bps round-trip, 150 bps/year borrow (illiquid, expensive borrow)
+
+The higher borrow cost for R2000 is critical — small-cap skew-selected shorts
+are often hard-to-borrow names. Net Sharpe may be significantly degraded for
+R2000 even if gross alpha is present.
+
+PERFORMANCE METRICS (computed for each index portfolio AND the combined):
+- Annualized gross and net return
+- Annualized gross and net Sharpe
+- Maximum drawdown
+- Calmar ratio
+- Hit rate (% of months with positive short-portfolio return)
+- VIX orthogonalization Sharpe (load VIX from vrp_research namespace)
+- Bull-market Sharpe (years where SPY > 15%: 2017, 2019, 2021, 2023, 2024)
+- Bear-market Sharpe (years where SPY < 0%: 2018, 2022)
+
+CROSS-INDEX ALPHA ATTRIBUTION TABLE: Print a clean table with rows = each
+index portfolio and the combined, columns = the metrics above. Add a final
+row for the "theoretical" equal-weight of all three without vol-weighting.
+This is the primary deliverable of this section.
+
+ROLLING IC ANALYSIS (per index):
+Compute 252-day rolling rank IC between norm_skew and forward returns,
+separately for each index. If R2000 shows persistently higher IC than SP500
+or NDX100, that confirms the hypothesis that thin options markets create
+larger and more persistent mispricings.
+
+CACHE: section5_skew_backtest_v1 containing per-index return series, combined
+return series, metrics dicts, rolling IC series.
+
+VISUALIZATION (5 panels):
+1. Cumulative log return: one line per index portfolio + combined + SPY,
+   log scale. Use distinct colors: SP500=blue, NDX100=orange, R2000=green,
+   combined=white, SPY=grey dashed.
+2. Annual net Sharpe bar chart: grouped bars with one group per year, bars
+   colored by index. Stars mark bull-market years.
+3. Rolling 252-day IC per index (3 lines), with 63-day MA. Shade periods
+   where R2000 IC > SP500 IC to visualize regime-dependence.
+4. Transaction cost impact: side-by-side bar chart showing gross Sharpe vs
+   net Sharpe for each index. The gap between bars is larger for R2000,
+   illustrating borrow cost drag.
+5. Cross-index correlation of daily short portfolio returns: 3x3 heatmap
+   plus SPY row/column. Low off-diagonal values validate that the three
+   index portfolios are genuinely different exposures.
+
+
+================================================================================
+SECTION 6 — SIGNAL 2 BACKTEST: COMPOSITE ISSUANCE SHORT PORTFOLIO
+================================================================================
+
+RESEARCH QUESTION:
+Does composite issuance alpha exist across all three universes or is it
+concentrated? The academic literature on issuance anomalies (Daniel & Titman
+2006, Pontiff & Woodgate 2008) was primarily documented in large-cap samples.
+Does it survive in the Nasdaq 100 (tech issuance may be mechanically driven
+by SBC rather than management timing)? Is it stronger in R2000 (management
+timing signal cleaner, less analyst scrutiny)?
+
+PORTFOLIO CONSTRUCTION (run separately for each index):
+At each month-end rebalance, within each index, rank tickers by iso_neutral
+(sector-neutral issuance score). Select top ISO_N_SHORT_PCT = 20% as the
+short portfolio. Apply ISO_STALE_MONTHS = 6 staleness filter per ticker.
+
+Also run the raw (non-sector-neutral) version for each index. This produces
+six portfolio series total: raw and neutral for each of SP500, R2000, NDX100.
+
+NASDAQ 100 TECH ISSUANCE ADJUSTMENT:
+For the Nasdaq 100 specifically, add an additional filter: exclude tickers
+where the share count increase is primarily attributable to stock-based
+compensation (SBC) rather than new equity issuance. Proxy for this: if
+delta_shares > 0 but free cash flow per share is positive AND operating margin
+is expanding, flag as SBC-likely and reduce the issuance score weight by 50%.
+This is an experimental enhancement — test with and without this adjustment
+for NDX100 only and report both.
+
+HMM REGIME INTERACTION (reuse from sibling notebook):
+Load hmm_b_state from gex_research/section4_hmm_augmented_v3. Compute the
+average 63-day forward return of the top-quintile issuers separately per HMM
+state, separately per index. Print a 3-index x 3-state table. The hypothesis:
+issuance signal is strongest in Calm (state 0) across all indices, but the
+magnitude of the effect differs — largest in R2000 (management timing clearest
+in low-volatility environments where valuations are stretched).
+
+TRANSACTION COST MODEL (per index):
+- SP500:  8 bps round-trip, 40 bps/year borrow
+- NDX100: 8 bps round-trip, 30 bps/year borrow
+- R2000:  12 bps round-trip, 80 bps/year borrow
+
+Measure and report actual monthly turnover per index. R2000 quarterly filings
+may arrive more sporadically, causing higher turnover.
+
+PERFORMANCE METRICS: Same set as Section 5, plus turnover-adjusted Sharpe
+and regime-conditional Sharpe per index.
+
+CROSS-INDEX ATTRIBUTION TABLE: Same format as Section 5 — the primary
+deliverable. Rows = SP500 raw, SP500 neutral, NDX100 raw, NDX100 neutral
+(+ SBC-adjusted), R2000 raw, R2000 neutral, combined. Columns = metrics.
+
+NDX100 TECH ISSUANCE DIAGNOSTIC: Print a separate mini-table for NDX100
+comparing: raw signal Sharpe, neutral Sharpe, SBC-adjusted Sharpe. If the
+SBC adjustment materially improves Sharpe, document this as an index-specific
+signal refinement.
+
+CACHE: section6_issuance_backtest_v1.
+
+VISUALIZATION (5 panels):
+1. Cumulative log return: one line per index (neutral version) + combined +
+   SPY, log scale.
+2. Sector composition heatmap across time: for each index separately, show
+   which sectors dominate the short portfolio each year (3 small heatmaps
+   stacked vertically). This is the primary visual for diagnosing whether
+   sector neutralization is working correctly.
+3. Raw vs neutral Sharpe per index: paired bars for each index showing raw
+   signal Sharpe vs sector-neutral Sharpe. If neutralization helps some
+   indices more than others, this is immediately visible.
+4. Regime-conditional return: 3-panel subplot (one per index), each showing
+   mean 63-day short return for Calm/Elevated/Crisis HMM states. Expected
+   pattern: strong negative short return in Calm for all indices, weakest
+   for NDX100.
+5. NDX100 SBC adjustment impact: for NDX100 only, time series of short
+   portfolio cumulative return with and without SBC adjustment filter.
+
+
+================================================================================
+SECTION 7 — SIGNAL 3 BACKTEST: ESTIMATE REVISION BREADTH SHORT PORTFOLIO
+================================================================================
+
+RESEARCH QUESTION:
+Does analyst estimate revision breadth generate alpha across all three
+universes? Is it strongest in R2000 where analyst coverage is sparse and
+revisions are rare but highly informative? Does the signal timing pattern
+(continuous vs seasonal like PEAD) hold across all three universes?
+
+PORTFOLIO CONSTRUCTION (run separately for each index):
+At each month-end rebalance, within each index, rank by rev_z (the within-index
+z-scored revision velocity). Select the bottom REV_N_SHORT_PCT = 20% (most
+negative revision velocity) as the short portfolio. Hold for REV_HOLD_DAYS
+= 42 trading days.
+
+ANALYST COVERAGE INTERACTION TEST:
+For each index, separately run the backtest twice:
+(a) Full index: all tickers with valid rev_z data
+(b) Thin-coverage only: tickers where coverage_count (from Section 4) is in
+    the bottom tercile of that index's coverage distribution
+
+Compare (a) vs (b) Sharpe within each index. The hypothesis is that thin-
+coverage stocks drive the bulk of the alpha: when few analysts are watching,
+revisions are more informative and the market is slower to react.
+
+For R2000, also run:
+(c) Single-analyst tickers only (single_analyst_flag == True)
+Report this Sharpe separately as a footnote — it will be noisy but directionally
+informative.
+
+PERSISTENCE FILTER (same as original prompt but per index):
+Also test the persistence-filtered version (3 consecutive weeks of negative
+rev_velocity) per index. The persistence filter may be more valuable in SP500
+(where single-week noise is high) and less valuable in R2000 (where even a
+single revision is informative due to low base rate of analyst activity).
+
+PEAD CORRELATION TEST:
+Load PEAD short returns from pead_research/section3_portfolio_v1 if available.
+Compute rolling 63-day correlation of each index's revision short portfolio
+with PEAD. If correlation < 0.3, the signals are complementary. Report this
+per index — the R2000 revision signal may have lower PEAD correlation than
+SP500 because R2000 PEAD effects work on different timescales.
+
+POSITION COUNT SEASONALITY CHECK (per index):
+Plot monthly average position count for each index's revision portfolio.
+Confirm that R2000 does NOT show the strong seasonal (Feb/May/Aug/Nov) spike
+seen in PEAD — if it does, the signal is behaving like PEAD despite different
+construction, which would reduce its diversification value.
+
+TRANSACTION COST MODEL (same as Section 6 per-index rates):
+- SP500:  8 bps, 40 bps/year borrow
+- NDX100: 8 bps, 30 bps/year borrow
+- R2000:  12 bps, 80 bps/year borrow
+
+CROSS-INDEX ATTRIBUTION TABLE: Rows = each index (full + thin-coverage
+subsample), columns = metrics. This is the primary deliverable.
+
+CACHE: section7_revision_backtest_v1.
+
+VISUALIZATION (5 panels):
+1. Cumulative log return per index + combined + SPY, log scale.
+2. Full-coverage vs thin-coverage Sharpe comparison: 3 grouped bar charts
+   (one per index), each with full/thin/persistence-filtered bars.
+3. Monthly position count per index (3 lines, same axes). Annotate any
+   seasonal patterns. If R2000 is still seasonal, print a hypothesis for why.
+4. Rolling 63-day correlation with PEAD short per index. Shade periods where
+   correlation > 0.3 (reduced diversification benefit).
+5. Annual net Sharpe per index, grouped bar chart, bull years starred.
+
+
+================================================================================
+SECTION 8 — THREE-SIGNAL ENSEMBLE AND CROSS-INDEX ATTRIBUTION
+================================================================================
+
+RESEARCH QUESTION:
+Which combination of signals and which index universe produces the most
+consistent short-side alpha? Does the ensemble benefit from spanning all three
+indices, or does concentrating on the best-performing index + best-performing
+signal produce superior results?
+
+WHAT TO BUILD:
+This section runs two parallel analyses:
+
+ANALYSIS A — WITHIN-INDEX ENSEMBLES:
+For each index separately, build an ensemble of the three signals within that
+index:
+    ensemble_sp500  = equal-weight(skew_sp500, iso_sp500, rev_sp500)
+    ensemble_r2000  = equal-weight(skew_r2000, iso_r2000, rev_r2000)
+    ensemble_ndx100 = equal-weight(skew_ndx100, iso_ndx100, rev_ndx100)
+
+This tests whether combining signals within an index improves Sharpe vs any
+single signal within that index.
+
+ANALYSIS B — CROSS-INDEX ENSEMBLES:
+Take the best-performing signal from each index (based on in-sample net Sharpe
+from Sections 5-7) and combine across indices:
+
+    ensemble_best_signals = vol-weight(best_signal_sp500,
+                                       best_signal_r2000,
+                                       best_signal_ndx100)
+
+Also build:
+    ensemble_all = equal-weight of all 9 signal-index combinations
+                   (3 signals x 3 indices)
+
+COMBINATION VARIANTS (for each of the above):
+1. Equal-weight
+2. Volatility-weight: inverse 63-day trailing vol, normalized to sum to 1
+3. Sharpe-weight: trailing 126-day Sharpe floored at 0, normalized to sum to 1
+
+PAIRWISE CORRELATION MATRIX (full):
+Build the complete N x N correlation matrix where N = all active portfolio
+series: skew_sp500, skew_r2000, skew_ndx100, iso_sp500, iso_r2000, iso_ndx100,
+rev_sp500, rev_r2000, rev_ndx100, PEAD short (if available), momentum short
+(if available from stock_ls), SPY.
+
+Sort this matrix by hierarchical clustering to reveal which signals/indices
+cluster together. If skew_r2000 clusters with rev_r2000 and iso_r2000 rather
+than with skew_sp500 and skew_ndx100, it means index membership drives
+co-movement more than signal type — a critical finding.
+
+ALPHA CONCENTRATION TEST:
+For each of the 9 signal-index combinations, compute the marginal Sharpe
+contribution to the all-9 ensemble. Rank by contribution. Print a ranked table:
+which (signal, index) pair contributes most to ensemble Sharpe? This directly
+answers the research question of where alpha is concentrated.
+
+VIX ORTHOGONALIZATION:
+Apply VIX residualization to the best ensemble variant. Sharpe degradation
+<20% confirms the ensemble is not a disguised volatility bet.
+
+WALK-FORWARD VALIDATION: Expanding-window, 4 folds:
+    Fold 1: Train 2014-2019, test 2020
+    Fold 2: Train 2014-2020, test 2021
+    Fold 3: Train 2014-2021, test 2022
+    Fold 4: Train 2014-2022, test 2023-2024
+
+In each fold, volatility-weight and Sharpe-weight ensemble weights are
+calibrated on training data only. Report OOS Sharpe by fold for:
+- Each of the 9 signal-index combinations individually
+- The three within-index ensembles
+- The cross-index best-signal ensemble
+- The all-9 equal-weight ensemble
+
+CACHE: section8_ensemble_v1.
+
+VISUALIZATION (5 panels):
+1. Cumulative log return: within-index ensembles (3 lines) + all-9 ensemble
+   + best individual signal + SPY, log scale.
+2. Full 11x11 (or larger) pairwise correlation heatmap, clustered. Color
+   scale: red = negative, white = zero, blue = positive. This is the
+   centrepiece visualization of the entire notebook.
+3. Alpha concentration bar chart: ranked marginal Sharpe contribution of each
+   (signal, index) pair. Color bars by index (SP500=blue, NDX100=orange,
+   R2000=green). This directly answers where the alpha lives.
+4. Walk-forward grouped bar chart: OOS Sharpe by fold, one bar per strategy
+   variant. Organize so within-index ensembles and cross-index ensembles are
+   visually grouped.
+5. Bull vs bear market performance matrix: 3x3 grid (signal x index) showing
+   average annual Sharpe in bull years vs bear years. Use a diverging colormap.
+   This reveals which (signal, index) combinations are regime-dependent.
+
+
+================================================================================
+SECTION 9 — FINAL SUMMARY AND OBJECT STORE INDEX
+================================================================================
+
+Print a structured summary box using box-drawing characters (same style as
+sibling notebooks) containing:
+
+DATA COVERAGE:
+- Universe size per index (post-liquidity-filter)
+- Options sub-universe size per index
+- SF1 quarterly filing count per index
+- Consensus EPS observation count per index
+- Date range of all panels
+- Survivorship bias warning if applicable
+
+MAIN FINDINGS TABLE — ALPHA CONCENTRATION:
+Print a ranked table with rows sorted by OOS Sharpe (descending):
+
+    Rank | Signal       | Index  | IS Net Sh | OOS Sh | Ortho Sh | Bull Sh
+    -----|--------------|--------|-----------|--------|----------|--------
+      1  | ?            | ?      |    ?      |   ?    |    ?     |   ?
+      2  | ?            | ?      |    ?      |   ?    |    ?     |   ?
+     ...
+      9  | ?            | ?      |    ?      |   ?    |    ?     |   ?
+     10  | Ensemble-All | ALL    |    ?      |   ?    |    ?     |   ?
+     11  | SPY B&H      | -      |    ?      |   ?    |    -     |   ?
+
+This table is the primary research output of the entire notebook.
+
+CROSS-INDEX ALPHA CONCLUSION BLOCK (numbered, one sentence each):
+1. Which index showed the strongest alpha for the IV skew signal
+2. Which index showed the strongest alpha for the composite issuance signal
+3. Which index showed the strongest alpha for the revision breadth signal
+4. Whether thin-coverage stocks drove R2000 revision breadth alpha
+5. Whether the Nasdaq 100 SBC adjustment materially changed issuance alpha
+6. Whether within-index ensembles outperform individual signals
+7. Whether cross-index diversification improves over the best within-index
+   ensemble
+8. Which (signal, index) pair had the highest marginal contribution to the
+   all-9 ensemble
+9. Which pairwise correlations were below 0.3 (genuine diversification pairs)
+10. Recommended production configuration: which signal(s), which index(es),
+    which ensemble variant to prioritize based on OOS results
+
+OBJECT STORE INDEX:
+Print a table of all cached keys in the three_signals_v2/ namespace with their
+compressed sizes in MB and a one-line description. Total must be below 600 MB.
+
+ENSEMBLE EXPORT TO GEX_RESEARCH:
+Export a consolidated ensemble_features DataFrame to the gex_research/
+namespace for use by sibling notebooks. The export contains, for each trading
+date, float32 columns:
+    skew_z_sp500, skew_z_r2000, skew_z_ndx100
+    iso_z_sp500, iso_z_r2000, iso_z_ndx100
+    rev_z_sp500, rev_z_r2000, rev_z_ndx100
+    ensemble_best_signal    (the top-ranked individual signal from OOS results)
+    ensemble_cross_index    (the cross-index ensemble signal)
+    ensemble_all_9          (the all-9 equal-weight ensemble signal)
+
+Use the same merging pattern as the VRP notebook's ensemble export (merge on
+date index, outer join, fill missing with NaN).
+
+
+================================================================================
+IMPLEMENTATION NOTES FOR THE LLM
+================================================================================
+
+ON QUANTCONNECT API PATTERNS:
+- qb.add_equity(ticker, Resolution.DAILY) must be called before qb.history
+- qb.get_etf_constituents("SPY") returns current holdings — log if historical
+  constituents are unavailable (survivorship bias risk)
+- qb.history[OptionUniverse](symbol, start, end) is an iterable — loop over
+  it, never index with .loc or .iloc directly
+- qb.add_data(QuandlTable, "SHARADAR/SF1", Resolution.DAILY) requires a
+  Sharadar subscription; add try/except with a clear error message if absent
+- Use DataNormalizationMode.RAW for options-related equity price lookups;
+  DataNormalizationMode.ADJUSTED for pure price/return panels
+- Never call .set_filter on an already-added option symbol; re-add with filter
+
+ON UNIVERSE CONSTRUCTION FOR RUSSELL 2000:
+- IWM holds ~2,000 positions; qb.get_etf_constituents("IWM") may return a
+  large list. Cap at MAX_UNIVERSE_PER_INDEX = 500 by sorting descending on
+  the weight field returned by get_etf_constituents and taking the top 500.
+  The weight field is proportional to market cap within the ETF.
+- Many R2000 tickers will fail the Sharadar SF1 pull (small companies with
+  no Sharadar coverage). Log and count these silently. Do not raise errors.
+- R2000 options coverage will be thin for many names — expect <30% of R2000
+  tickers to have valid options data across the full sample period.
+
+ON PER-INDEX Z-SCORING:
+- When computing cross-sectional z-scores within an index, the peer group is
+  strictly that index's member list at that date. Do not mix SP500 and R2000
+  tickers in the same z-score normalization.
+- At each quarter-end, compute z-scores only over tickers with valid
+  (non-NaN) fundamental data for that quarter. Minimum 20 valid observations
+  required to compute a meaningful cross-sectional z-score — skip the quarter
+  for that index if the count is below 20.
+
+ON MEMORY MANAGEMENT FOR LARGER UNIVERSE:
+- The combined universe is ~3-4x larger than the original single-index notebook.
+  Process everything in smaller batches: 50 tickers for price data pulls,
+  15 tickers for options chain pulls.
+- After each major DataFrame construction, call downsample_df() immediately
+  before storing and del all intermediate list/dict objects.
+- Call gc.collect() between sections, especially after options chain processing.
+- If total RAM usage exceeds ~8 GB (QC research notebook limit), reduce the
+  R2000 sub-sample further or process R2000 in two separate passes.
+
+ON DTYPE COMPRESSION BEFORE CACHING:
+- float64 -> float32: df = df.astype(np.float32)
+- int64 column with range [-128, 127] -> int8
+- String columns with <50 unique values -> pd.Categorical
+- For dict-of-DataFrames (the per-index panel structure), compress the entire
+  dict in a single _compress() call rather than compressing each DataFrame
+  separately — the cross-DataFrame redundancy improves compression ratio.
+
+ON HANDLING MISSING SHARADAR DATA (especially for R2000):
+- Expect 20-40% of R2000 tickers to have no SF1 coverage. Log a count at the
+  end of Section 3 and Section 4.
+- Never drop rows with NaN fundamentals during signal construction — use
+  .ffill(limit=4) (max 4-quarter forward fill) then NaN the remainder.
+- For the R2000 single-analyst coverage flag, check if the number of distinct
+  datekey entries in the trailing 90-day window for epsnxtq is exactly 1.
+  Store this as a boolean column before downsampling.
+
+ON INTERPRETING CROSS-INDEX ALPHA DIFFERENCES:
+- If R2000 shows higher gross alpha but lower net alpha after borrow costs,
+  explicitly print this finding in the attribution table with a note: "R2000
+  alpha exists but is partially consumed by higher frictions."
+- If NDX100 shows no alpha for any signal, explicitly print: "NDX100 alpha
+  absent — consistent with deep liquidity and high analyst coverage leading
+  to efficient pricing of all three signals."
+- If alpha is concentrated in only one (signal, index) pair, flag this as
+  potential data mining risk and recommend OOS validation on 2025 data before
+  production deployment.
+
+================================================================================
+END OF PROMPT
+================================================================================
